@@ -12,10 +12,20 @@ on:
         description: >-
           auto: pull_request and push events scan only the commits they add
           (shallow checkout); every other event (schedule, workflow_dispatch,
-          workflow_run, ...) scans full history. full: always scan full history.
+          workflow_run, ...) scans full history unless base-sha is set. full:
+          always scan full history.
         required: false
         type: string
         default: 'auto'
+      base-sha:
+        description: >-
+          When set (scan-mode auto), scan only the commits after this SHA up to
+          the checked-out commit, e.g. github.event.workflow_run.head_sha after a
+          workflow that pushed to the default branch. Falls back to full history
+          when the range cannot be resolved or exceeds 500 commits.
+        required: false
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -30,6 +40,8 @@ jobs:
       EVENT_NAME: ${{ github.event_name }}
       PR_COMMITS: ${{ github.event.pull_request.commits }}
       PUSH_COMMIT_IDS: ${{ toJSON(github.event.commits.*.id) }}
+      BASE_SHA: ${{ inputs.base-sha }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Compute scan range
         id: depth
@@ -40,7 +52,16 @@ jobs:
           # falls back to full history). Any other event, or scan-mode=full,
           # scans everything.
           n=0
-          if [ "$SCAN_MODE" != "full" ]; then
+          if [ "$SCAN_MODE" != "full" ] && [ -n "$BASE_SHA" ]; then
+            ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$GITHUB_SHA" \
+              --jq 'if .status == "ahead" or .status == "identical" then .ahead_by else "" end' 2>/dev/null || true)
+            if [ -n "$ahead" ] && [ "$ahead" -le 500 ]; then
+              n=$ahead
+              if [ "$n" -eq 0 ]; then echo "Nothing after $BASE_SHA; scanning the tip commit"; n=1; fi
+            else
+              echo "Range $BASE_SHA...$GITHUB_SHA unresolved or over 500 commits; scanning full history"
+            fi
+          elif [ "$SCAN_MODE" != "full" ]; then
             case "$EVENT_NAME" in
               pull_request) n="$PR_COMMITS" ;;
               push) n=$(printf '%s' "$PUSH_COMMIT_IDS" | grep -oE '[0-9a-f]{40}' | wc -l) ;;
